@@ -41,6 +41,11 @@ const (
 	// relistInterval so multiple ate-api-server replicas started together do not
 	// stampede PostgreSQL with synchronized full-table ListWorkers scans.
 	relistJitterFactor = 0.2
+
+	// maxEventBatch caps how many already-buffered watch events watchEvents
+	// drains into a single applyBatch call so bursts trigger one snapshot
+	// rebuild instead of one per event.
+	maxEventBatch = 128
 )
 
 // workerEntry holds the latest version of one worker so status and allocation
@@ -105,7 +110,7 @@ type Cache struct {
 	snap  atomic.Pointer[workerSnapshot]
 	ready atomic.Bool
 
-	// mu serializes writers (applyEvent, relist, Forget, AddHandler).
+	// mu serializes writers (applyBatch, relist, Forget, AddHandler).
 	// Readers never acquire mu; they read lock-free from snap.
 	mu       sync.Mutex
 	entries  map[string]*workerEntry
@@ -341,26 +346,31 @@ func (c *Cache) nextRelistDelay() time.Duration {
 func (c *Cache) watchEvents(ctx context.Context, watch *store.WorkerWatch) {
 	timer := time.NewTimer(c.nextRelistDelay())
 	defer timer.Stop()
+	var batchBuf [maxEventBatch]store.WorkerEvent
 	for {
 		select {
 		case event, ok := <-watch.Events:
 			if !ok {
-				c.ready.Store(false)
-				watch.Close()
-				if ctx.Err() != nil {
+				watch = c.handleDisconnect(ctx, watch, timer)
+				if watch == nil {
 					return
 				}
-				slog.WarnContext(ctx, "worker cache: watch channel closed, resyncing")
-				watch = c.resync(ctx)
+				continue
+			}
+			batch, closed := drainEvents(watch.Events, batchBuf[:0], event)
+			if ctx.Err() != nil {
+				clear(batch)
+				c.ready.Store(false)
+				watch.Close()
+				return
+			}
+			c.applyBatch(batch)
+			clear(batch)
+			if closed {
+				watch = c.handleDisconnect(ctx, watch, timer)
 				if watch == nil {
-					return // context cancelled
+					return
 				}
-				c.ready.Store(true)
-				// resync just completed a full relist; push the next periodic
-				// relist out by a fresh jittered interval.
-				timer.Reset(c.nextRelistDelay())
-			} else {
-				c.applyEvent(event)
 			}
 		case <-timer.C:
 			if err := c.relist(ctx); err != nil {
@@ -373,6 +383,42 @@ func (c *Cache) watchEvents(ctx context.Context, watch *store.WorkerWatch) {
 			return
 		}
 	}
+}
+
+func (c *Cache) handleDisconnect(ctx context.Context, watch *store.WorkerWatch, timer *time.Timer) *store.WorkerWatch {
+	c.ready.Store(false)
+	watch.Close()
+	if ctx.Err() != nil {
+		return nil
+	}
+	slog.WarnContext(ctx, "worker cache: watch channel closed, resyncing")
+	watch = c.resync(ctx)
+	if watch == nil {
+		return nil // context cancelled
+	}
+	c.ready.Store(true)
+	// resync just completed a full relist; push the next periodic
+	// relist out by a fresh jittered interval.
+	timer.Reset(c.nextRelistDelay())
+	return watch
+}
+
+// drainEvents appends first and any further events already buffered in ch up
+// to cap(buf) without blocking, reporting whether ch closed during the drain.
+func drainEvents(ch <-chan store.WorkerEvent, buf []store.WorkerEvent, first store.WorkerEvent) ([]store.WorkerEvent, bool) {
+	buf = append(buf, first)
+	for len(buf) < cap(buf) {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return buf, true
+			}
+			buf = append(buf, ev)
+		default:
+			return buf, false
+		}
+	}
+	return buf, false
 }
 
 func (c *Cache) resync(ctx context.Context) *store.WorkerWatch {
@@ -395,44 +441,58 @@ func (c *Cache) resync(ctx context.Context) *store.WorkerWatch {
 	return watch
 }
 
-func (c *Cache) applyEvent(event store.WorkerEvent) {
-	key := workerKey(event.Worker)
+func (c *Cache) applyBatch(events []store.WorkerEvent) {
 	c.mu.Lock()
-	var handlers []func(*ateapi.Worker)
-	switch event.Type {
-	case store.WorkerEventDeleted:
-		if _, ok := c.entries[key]; ok {
-			delete(c.entries, key)
-			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
+	dirty := false
+	var toNotify []*ateapi.Worker
+	for _, event := range events {
+		key := workerKey(event.Worker)
+		switch event.Type {
+		case store.WorkerEventDeleted:
+			if _, ok := c.entries[key]; ok {
+				delete(c.entries, key)
+				dirty = true
+			}
+		case store.WorkerEventCreated, store.WorkerEventUpdated:
+			entry, ok := c.entries[key]
+			if !ok {
+				entry = &workerEntry{}
+				entry.worker.Store(event.Worker)
+				c.entries[key] = entry
+				dirty = true
+				if len(c.handlers) > 0 {
+					toNotify = append(toNotify, event.Worker)
+				}
+				continue
+			}
+			existing := entry.worker.Load()
+			existingVer := existing.GetMetadata().GetVersion()
+			newVer := event.Worker.GetMetadata().GetVersion()
+			if newVer < existingVer ||
+				(existingVer > 0 && newVer == existingVer && existing.GetMetadata().GetUid() == event.Worker.GetMetadata().GetUid()) {
+				continue
+			}
+			if event.Worker.GetNodeName() != existing.GetNodeName() {
+				// Allocate a fresh entry so readers on the previous snapshot keep
+				// seeing a worker whose NodeName matches that snapshot's byNode key.
+				entry = &workerEntry{}
+				entry.worker.Store(event.Worker)
+				c.entries[key] = entry
+				dirty = true
+			} else {
+				entry.worker.Store(event.Worker)
+			}
+			if len(c.handlers) > 0 {
+				toNotify = append(toNotify, event.Worker)
+			}
 		}
-	case store.WorkerEventCreated, store.WorkerEventUpdated:
-		entry, ok := c.entries[key]
-		if !ok {
-			entry = &workerEntry{}
-			entry.worker.Store(event.Worker)
-			c.entries[key] = entry
-			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
-			handlers = c.handlers
-			break
-		}
-		existing := entry.worker.Load()
-		if event.Worker.GetMetadata().GetVersion() < existing.GetMetadata().GetVersion() {
-			break
-		}
-		if event.Worker.GetNodeName() != existing.GetNodeName() {
-			// Allocate a fresh entry so readers on the previous snapshot keep
-			// seeing a worker whose NodeName matches that snapshot's byNode key.
-			entry = &workerEntry{}
-			entry.worker.Store(event.Worker)
-			c.entries[key] = entry
-			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
-		} else {
-			entry.worker.Store(event.Worker)
-		}
-		handlers = c.handlers
 	}
+	if dirty {
+		c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
+	}
+	handlers := c.handlers
 	c.mu.Unlock()
-	notify(handlers, event.Worker)
+	notify(handlers, toNotify...)
 }
 
 func workerKey(w *ateapi.Worker) string {

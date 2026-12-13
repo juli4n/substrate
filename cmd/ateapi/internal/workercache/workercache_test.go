@@ -582,6 +582,8 @@ func TestCache_AddHandler_SeesAppliedEvents(t *testing.T) {
 
 	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeWorker("ns", "pod1", 1)})
 	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeWorker("ns", "pod1", 3)})
+	// Exact-version replay (as produced when local publish precedes the outbox poll) must be a no-op.
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeWorker("ns", "pod1", 3)})
 	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: makeWorker("ns", "pod2", 1)})
 	fs.send(store.WorkerEvent{Type: store.WorkerEventDeleted, Worker: makeWorker("ns", "pod2", 1)})
 	eventually(t, func() bool {
@@ -941,4 +943,44 @@ func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
 
 	close(done)
 	wg.Wait()
+}
+
+func TestCache_OutOfOrderBatchFencesOlderVersions(t *testing.T) {
+	fs := newFakeStore(makeWorkerOnNode("ns", "pod1", "node-a", 1))
+	c := workercache.New(fs, time.Hour)
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var h handlerRecorder
+	c.AddHandler(h.handle)
+
+	w5 := makeWorkerOnNode("ns", "pod1", "node-a", 5)
+	w5.Status.Allocated = &ateapi.WorkerResources{Actors: 5}
+	w3 := makeWorkerOnNode("ns", "pod1", "node-a", 3)
+	w3.Status.Allocated = &ateapi.WorkerResources{Actors: 3}
+	w4 := makeWorkerOnNode("ns", "pod1", "node-a", 4)
+	w4.Status.Allocated = &ateapi.WorkerResources{Actors: 4}
+
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w5})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w3})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w4})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w5})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: makeWorkerOnNode("ns", "sentinel", "node-a", 1)})
+
+	// Wait on handler delivery of sentinel rather than c.Worker so notify for
+	// earlier events in the same batch has completed.
+	eventually(t, func() bool {
+		return len(h.versions(workerName("ns", "sentinel"))) == 1
+	}, 2*time.Second)
+
+	got, err := c.Worker(workerName("ns", "pod1"))
+	if err != nil {
+		t.Fatalf("Worker: %v", err)
+	}
+	if got.GetMetadata().GetVersion() != 5 || got.GetStatus().GetAllocated().GetActors() != 5 {
+		t.Fatalf("Worker(pod1) = v%d actors=%d, want v5 actors=5", got.GetMetadata().GetVersion(), got.GetStatus().GetAllocated().GetActors())
+	}
+	if diff := cmp.Diff([]int64{1, 5}, h.versions(workerName("ns", "pod1"))); diff != "" {
+		t.Errorf("pod1 handler versions (-want +got):\n%s", diff)
+	}
 }
