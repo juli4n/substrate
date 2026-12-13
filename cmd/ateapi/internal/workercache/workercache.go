@@ -13,15 +13,17 @@
 // limitations under the License.
 
 // Package workercache maintains an in-memory view of all workers, kept current
-// via store.Interface.WatchWorkers. It exposes Workers() for fast O(1) reads
-// during actor scheduling and is the natural home for future indices (by node,
-// by label, etc.) as scheduling requirements grow.
+// via store.Interface.WatchWorkers. Reads use a lock-free atomic snapshot with
+// a by-node index so scheduling can iterate matching workers without copying
+// the fleet or blocking on watch updates.
 package workercache
 
 import (
 	"context"
 	"fmt"
+	"iter"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +43,57 @@ const (
 	relistJitterFactor = 0.2
 )
 
+// workerEntry holds the latest version of one worker so status and allocation
+// updates swap a single atomic pointer without rebuilding the fleet snapshot.
+type workerEntry struct {
+	worker atomic.Pointer[ateapi.Worker]
+}
+
+// workerSnapshot is an immutable view of the fleet membership and indices,
+// replaced only on relist or when workers are added, deleted, or change node.
+type workerSnapshot struct {
+	all    []*workerEntry
+	byName map[string]*workerEntry
+	byNode map[string][]*workerEntry
+}
+
+func buildSnapshot(entries map[string]*workerEntry, prev *workerSnapshot) *workerSnapshot {
+	n := len(entries)
+	all := make([]*workerEntry, 0, n)
+	byName := make(map[string]*workerEntry, n)
+
+	nodeHint := 0
+	if prev != nil {
+		nodeHint = len(prev.byNode)
+	}
+	nodeCounts := make(map[string]int, nodeHint)
+	for key, e := range entries {
+		all = append(all, e)
+		byName[key] = e
+		nodeCounts[e.worker.Load().GetNodeName()]++
+	}
+
+	// Carve all per-node slices from a single flat backing array with 3-index
+	// slicing so rebuilds do O(1) slice allocations regardless of node count.
+	nodeBacking := make([]*workerEntry, n)
+	byNode := make(map[string][]*workerEntry, len(nodeCounts))
+	nodeOff := 0
+	for node, count := range nodeCounts {
+		byNode[node] = nodeBacking[nodeOff : nodeOff : nodeOff+count]
+		nodeOff += count
+	}
+	for _, e := range all {
+		node := e.worker.Load().GetNodeName()
+		byNode[node] = append(byNode[node], e)
+	}
+
+	return &workerSnapshot{
+		all:    all,
+		byName: byName,
+		byNode: byNode,
+	}
+}
+
 // Cache maintains an in-memory snapshot of all workers.
 //
 // TODO: add metrics — at minimum a gauge for worker count, a counter for
@@ -49,11 +102,14 @@ type Cache struct {
 	store          workerListWatcher
 	relistInterval time.Duration
 
-	mu       sync.RWMutex
-	workers  map[string]*ateapi.Worker
-	handlers []func(*ateapi.Worker)
-
+	snap  atomic.Pointer[workerSnapshot]
 	ready atomic.Bool
+
+	// mu serializes writers (applyEvent, relist, Forget, AddHandler).
+	// Readers never acquire mu; they read lock-free from snap.
+	mu       sync.Mutex
+	entries  map[string]*workerEntry
+	handlers []func(*ateapi.Worker)
 }
 
 // AddHandler registers handler to be called with every Worker the cache holds
@@ -64,9 +120,9 @@ type Cache struct {
 func (c *Cache) AddHandler(handler func(*ateapi.Worker)) {
 	c.mu.Lock()
 	c.handlers = append(c.handlers, handler)
-	current := make([]*ateapi.Worker, 0, len(c.workers))
-	for _, w := range c.workers {
-		current = append(current, w)
+	current := make([]*ateapi.Worker, 0, len(c.entries))
+	for _, e := range c.entries {
+		current = append(current, e.worker.Load())
 	}
 	c.mu.Unlock()
 	for _, w := range current {
@@ -94,7 +150,7 @@ func New(store workerListWatcher, relistInterval time.Duration) *Cache {
 	return &Cache{
 		store:          store,
 		relistInterval: relistInterval,
-		workers:        make(map[string]*ateapi.Worker),
+		entries:        make(map[string]*workerEntry),
 	}
 }
 
@@ -118,35 +174,99 @@ func (c *Cache) Start(ctx context.Context) error {
 	return nil
 }
 
+// Filter narrows which workers Cache.Matching yields. It is a superset hint:
+// the cache applies whichever indices it maintains and may yield extra workers,
+// so callers still check every constraint.
+type Filter struct {
+	// Nodes, when non-empty, restricts iteration to workers running on one of
+	// these nodes.
+	Nodes []string
+}
+
+func (c *Cache) snapshot() (*workerSnapshot, error) {
+	if !c.ready.Load() {
+		return nil, fmt.Errorf("worker cache not ready")
+	}
+	return c.snap.Load(), nil
+}
+
+// Matching returns a reusable iterator over cached workers matching filter. It
+// reads from a lock-free snapshot without copying the fleet; yielded workers
+// must not be modified by the caller. Returns an error if the cache is not
+// ready (brief window during reconnect); callers are expected to retry.
+func (c *Cache) Matching(filter Filter) (iter.Seq[*ateapi.Worker], error) {
+	snap, err := c.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	nodes := filter.Nodes
+	if len(nodes) == 0 {
+		return func(yield func(*ateapi.Worker) bool) {
+			for _, e := range snap.all {
+				if !yield(e.worker.Load()) {
+					return
+				}
+			}
+		}, nil
+	}
+	if len(nodes) == 1 {
+		entries := snap.byNode[nodes[0]]
+		return func(yield func(*ateapi.Worker) bool) {
+			for _, e := range entries {
+				if !yield(e.worker.Load()) {
+					return
+				}
+			}
+		}, nil
+	}
+	nodeSlices := make([][]*workerEntry, 0, len(nodes))
+	for i, node := range nodes {
+		if i > 0 && slices.Contains(nodes[:i], node) {
+			continue
+		}
+		if entries := snap.byNode[node]; len(entries) > 0 {
+			nodeSlices = append(nodeSlices, entries)
+		}
+	}
+	return func(yield func(*ateapi.Worker) bool) {
+		for _, entries := range nodeSlices {
+			for _, e := range entries {
+				if !yield(e.worker.Load()) {
+					return
+				}
+			}
+		}
+	}, nil
+}
+
 // Workers returns a snapshot of all currently known workers. The returned
 // slice and its elements must not be modified by the caller. Returns an error
 // if the cache is not ready (brief window during reconnect); callers are
 // expected to retry.
 func (c *Cache) Workers() ([]*ateapi.Worker, error) {
-	if !c.ready.Load() {
-		return nil, fmt.Errorf("worker cache not ready")
+	snap, err := c.snapshot()
+	if err != nil {
+		return nil, err
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]*ateapi.Worker, 0, len(c.workers))
-	for _, w := range c.workers {
-		out = append(out, w)
+	out := make([]*ateapi.Worker, len(snap.all))
+	for i, e := range snap.all {
+		out[i] = e.worker.Load()
 	}
 	return out, nil
 }
 
-// Worker returns the worker with the given name.
+// Worker returns the worker with the given name. The returned worker must not
+// be modified by the caller.
 func (c *Cache) Worker(name string) (*ateapi.Worker, error) {
-	if !c.ready.Load() {
-		return nil, fmt.Errorf("worker cache not ready")
+	snap, err := c.snapshot()
+	if err != nil {
+		return nil, err
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	worker, ok := c.workers[name]
+	e, ok := snap.byName[name]
 	if !ok {
 		return nil, store.ErrNotFound
 	}
-	return worker, nil
+	return e.worker.Load(), nil
 }
 
 // Forget removes a worker that a store write proved no longer exists. The
@@ -156,7 +276,11 @@ func (c *Cache) Worker(name string) (*ateapi.Worker, error) {
 func (c *Cache) Forget(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.workers, name)
+	if _, ok := c.entries[name]; !ok {
+		return
+	}
+	delete(c.entries, name)
+	c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
 }
 
 func (c *Cache) sync(ctx context.Context) (*store.WorkerWatch, error) {
@@ -185,22 +309,27 @@ func (c *Cache) relist(ctx context.Context) error {
 		}
 		pageToken = page.NextPageToken
 	}
-	newMap := make(map[string]*ateapi.Worker, len(workers))
+	newEntries := make(map[string]*workerEntry, len(workers))
 	for _, w := range workers {
-		newMap[workerKey(w)] = w
+		e := &workerEntry{}
+		e.worker.Store(w)
+		newEntries[workerKey(w)] = e
 	}
+	snap := buildSnapshot(newEntries, c.snap.Load())
 	c.mu.Lock()
 	var changed []*ateapi.Worker
-	for key, w := range newMap {
-		old, ok := c.workers[key]
-		if !ok || old.GetMetadata().GetVersion() != w.GetMetadata().GetVersion() {
+	for key, e := range newEntries {
+		w := e.worker.Load()
+		old, ok := c.entries[key]
+		if !ok || old.worker.Load().GetMetadata().GetVersion() != w.GetMetadata().GetVersion() {
 			changed = append(changed, w)
 		}
 	}
-	c.workers = newMap
+	c.entries = newEntries
+	c.snap.Store(snap)
 	handlers := c.handlers
 	c.mu.Unlock()
-	slog.InfoContext(ctx, "worker cache synced", slog.Int("count", len(newMap)), slog.Int("changed", len(changed)))
+	slog.InfoContext(ctx, "worker cache synced", slog.Int("count", len(newEntries)), slog.Int("changed", len(changed)))
 	notify(handlers, changed...)
 	return nil
 }
@@ -272,13 +401,35 @@ func (c *Cache) applyEvent(event store.WorkerEvent) {
 	var handlers []func(*ateapi.Worker)
 	switch event.Type {
 	case store.WorkerEventDeleted:
-		delete(c.workers, key)
-	case store.WorkerEventCreated, store.WorkerEventUpdated:
-		existing, ok := c.workers[key]
-		if !ok || event.Worker.GetMetadata().GetVersion() >= existing.GetMetadata().GetVersion() {
-			c.workers[key] = event.Worker
-			handlers = c.handlers
+		if _, ok := c.entries[key]; ok {
+			delete(c.entries, key)
+			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
 		}
+	case store.WorkerEventCreated, store.WorkerEventUpdated:
+		entry, ok := c.entries[key]
+		if !ok {
+			entry = &workerEntry{}
+			entry.worker.Store(event.Worker)
+			c.entries[key] = entry
+			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
+			handlers = c.handlers
+			break
+		}
+		existing := entry.worker.Load()
+		if event.Worker.GetMetadata().GetVersion() < existing.GetMetadata().GetVersion() {
+			break
+		}
+		if event.Worker.GetNodeName() != existing.GetNodeName() {
+			// Allocate a fresh entry so readers on the previous snapshot keep
+			// seeing a worker whose NodeName matches that snapshot's byNode key.
+			entry = &workerEntry{}
+			entry.worker.Store(event.Worker)
+			c.entries[key] = entry
+			c.snap.Store(buildSnapshot(c.entries, c.snap.Load()))
+		} else {
+			entry.worker.Store(event.Worker)
+		}
+		handlers = c.handlers
 	}
 	c.mu.Unlock()
 	notify(handlers, event.Worker)

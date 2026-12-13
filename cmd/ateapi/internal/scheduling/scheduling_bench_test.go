@@ -255,8 +255,8 @@ func TestBenchScenarios(t *testing.T) {
 
 // BenchmarkSchedule times one placement per scenario and fleet size, the way
 // assignWorkerAttempt asks for it (see scheduleResume). The fleet is a plain
-// slice, so the workercache copy is not included; BenchmarkWorkers in
-// workercache measures that on its own.
+// slice, so workercache lookup and by-node indexing are not included;
+// BenchmarkMatching in workercache measures those on their own.
 func BenchmarkSchedule(b *testing.B) {
 	for _, n := range benchFleetSizes {
 		for _, sc := range benchScenarios {

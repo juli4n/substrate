@@ -17,6 +17,8 @@ package workercache_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -33,9 +35,14 @@ import (
 
 func TestCache_NotReadyBeforeStart(t *testing.T) {
 	c := workercache.New(newFakeStore(), time.Hour)
-	_, err := c.Workers()
-	if err == nil {
+	if _, err := c.Workers(); err == nil {
 		t.Fatal("expected error from Workers before Start, got nil")
+	}
+	if _, err := c.Matching(workercache.Filter{}); err == nil {
+		t.Fatal("expected error from Matching before Start, got nil")
+	}
+	if _, err := c.Matching(workercache.Filter{Nodes: []string{"node-a"}}); err == nil {
+		t.Fatal("expected error from Matching(node) before Start, got nil")
 	}
 	if _, err := c.Worker(workerName("ns", "pod")); err == nil {
 		t.Fatal("expected error from Worker before Start, got nil")
@@ -753,4 +760,185 @@ func TestCache_Relist_ResetsTimerAfterDisconnectResync(t *testing.T) {
 			t.Errorf("workers after periodic relist (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func makeWorkerOnNode(namespace, pod, node string, version int64) *ateapi.Worker {
+	w := makeWorker(namespace, pod, version)
+	w.NodeName = node
+	return w
+}
+
+func collectMatching(t *testing.T, c *workercache.Cache, filter workercache.Filter) []*ateapi.Worker {
+	t.Helper()
+	seq, err := c.Matching(filter)
+	if err != nil {
+		t.Fatalf("Matching(%+v): %v", filter, err)
+	}
+	return slices.Collect(seq)
+}
+
+func TestCache_Matching_ByNodeAndMutations(t *testing.T) {
+	wA1 := makeWorkerOnNode("ns", "pod-a1", "node-a", 1)
+	wA2 := makeWorkerOnNode("ns", "pod-a2", "node-a", 1)
+	wB1 := makeWorkerOnNode("ns", "pod-b1", "node-b", 1)
+	wC1 := makeWorkerOnNode("ns", "pod-c1", "node-c", 1)
+
+	fs := newFakeStore(wA1, wA2, wB1, wC1)
+	c := workercache.New(fs, time.Hour)
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if diff := cmp.Diff([]*ateapi.Worker{wA1, wA2, wB1, wC1}, collectMatching(t, c, workercache.Filter{}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching({}) mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wA1, wA2}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(node-a) mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wA1, wA2, wC1}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a", "node-c"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(node-a, node-c) mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wA1, wA2}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a", "node-a"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(duplicate node-a) mismatch (-want +got):\n%s", diff)
+	}
+	if got := collectMatching(t, c, workercache.Filter{Nodes: []string{"node-missing"}}); len(got) != 0 {
+		t.Errorf("Matching(node-missing) = %d workers, want 0", len(got))
+	}
+
+	// Early break stops iteration cleanly.
+	seq, err := c.Matching(workercache.Filter{})
+	if err != nil {
+		t.Fatalf("Matching({}): %v", err)
+	}
+	visited := 0
+	for range seq {
+		visited++
+		break
+	}
+	if visited != 1 {
+		t.Fatalf("early break visited = %d, want 1", visited)
+	}
+
+	// In-place status update on the same node is reflected immediately via Matching.
+	wA1Updated := makeWorkerOnNode("ns", "pod-a1", "node-a", 2)
+	wA1Updated.Status.Allocated = &ateapi.WorkerResources{Actors: 3}
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: wA1Updated})
+	eventually(t, func() bool {
+		w, err := c.Worker(workerName("ns", "pod-a1"))
+		return err == nil && w.GetMetadata().GetVersion() == 2
+	}, 2*time.Second)
+	if diff := cmp.Diff([]*ateapi.Worker{wA1Updated, wA2}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(node-a) after update (-want +got):\n%s", diff)
+	}
+
+	// Capture an iterator before moving pod-a2 to node-b: the older snapshot
+	// must keep yielding pod-a2 with node-a while new iterators see it on node-b.
+	beforeMove, err := c.Matching(workercache.Filter{Nodes: []string{"node-a"}})
+	if err != nil {
+		t.Fatalf("Matching(node-a): %v", err)
+	}
+	wA2Moved := makeWorkerOnNode("ns", "pod-a2", "node-b", 2)
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: wA2Moved})
+	eventually(t, func() bool {
+		w, err := c.Worker(workerName("ns", "pod-a2"))
+		return err == nil && w.GetNodeName() == "node-b"
+	}, 2*time.Second)
+	if diff := cmp.Diff([]*ateapi.Worker{wA1Updated, wA2}, slices.Collect(beforeMove), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("pre-move Matching(node-a) snapshot drifted (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wA1Updated}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(node-a) after move (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wB1, wA2Moved}, collectMatching(t, c, workercache.Filter{Nodes: []string{"node-b"}}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(node-b) after move (-want +got):\n%s", diff)
+	}
+
+	// Forget removes the worker from both the full fleet and by-node index.
+	c.Forget(workerName("ns", "pod-a1"))
+	if got := collectMatching(t, c, workercache.Filter{Nodes: []string{"node-a"}}); len(got) != 0 {
+		t.Errorf("Matching(node-a) after Forget = %d workers, want 0", len(got))
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{wB1, wA2Moved, wC1}, collectMatching(t, c, workercache.Filter{}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching({}) after Forget (-want +got):\n%s", diff)
+	}
+
+	// Delete removes the worker from both the full fleet and by-node index.
+	fs.send(store.WorkerEvent{
+		Type:   store.WorkerEventDeleted,
+		Worker: &ateapi.Worker{Metadata: &ateapi.ResourceMetadata{Name: workerName("ns", "pod-c1")}},
+	})
+	eventually(t, func() bool {
+		return len(collectMatching(t, c, workercache.Filter{Nodes: []string{"node-c"}})) == 0
+	}, 2*time.Second)
+	if diff := cmp.Diff([]*ateapi.Worker{wB1, wA2Moved}, collectMatching(t, c, workercache.Filter{}), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching({}) after delete (-want +got):\n%s", diff)
+	}
+}
+
+func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
+	initial := make([]*ateapi.Worker, 20)
+	for i := range initial {
+		initial[i] = makeWorkerOnNode("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), 1)
+	}
+	fs := newFakeStore(initial...)
+	c := workercache.New(fs, time.Hour)
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			node := fmt.Sprintf("node-%d", id)
+			nodeFilter := workercache.Filter{Nodes: []string{node}}
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if seq, err := c.Matching(workercache.Filter{}); err == nil {
+					for w := range seq {
+						_ = w.GetStatus().GetAllocated().GetActors()
+					}
+				}
+				if seq, err := c.Matching(nodeFilter); err == nil {
+					for w := range seq {
+						if w.GetNodeName() != node {
+							t.Errorf("Matching(%q) yielded worker on %q", node, w.GetNodeName())
+							return
+						}
+					}
+				}
+				_, _ = c.Worker(workerName("ns", fmt.Sprintf("pod-%d", id)))
+			}
+		}(g)
+	}
+
+	for v := int64(2); v <= 50; v++ {
+		i := int(v % 20)
+		w := makeWorkerOnNode("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), v)
+		w.Status.Allocated = &ateapi.WorkerResources{Actors: int32(v)}
+		fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w})
+	}
+	wNew := makeWorkerOnNode("ns", "pod-extra", "node-0", 1)
+	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: wNew})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeWorkerOnNode("ns", "pod-extra", "node-1", 2)})
+	fs.send(store.WorkerEvent{
+		Type:   store.WorkerEventDeleted,
+		Worker: &ateapi.Worker{Metadata: &ateapi.ResourceMetadata{Name: workerName("ns", "pod-extra")}},
+	})
+
+	sentinel := makeWorkerOnNode("ns", "pod-sentinel", "node-0", 1)
+	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: sentinel})
+	eventually(t, func() bool {
+		_, err := c.Worker(workerName("ns", "pod-sentinel"))
+		return err == nil
+	}, 2*time.Second)
+
+	close(done)
+	wg.Wait()
 }

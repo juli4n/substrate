@@ -19,12 +19,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"math/bits"
 	"math/rand"
 	"slices"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
 	"k8s.io/apimachinery/pkg/labels"
@@ -121,9 +123,13 @@ type Scheduler interface {
 	HasRoom(worker *ateapi.Worker, constraints Constraints) bool
 }
 
-// WorkerSource provides the whole fleet of workers.
+// WorkerSource provides read access to the worker fleet.
 type WorkerSource interface {
-	Workers() ([]*ateapi.Worker, error)
+	// Matching returns a reusable iterator over workers matching filter. Filter
+	// is a superset hint, so the source may yield extra workers. Schedule may
+	// iterate the returned sequence a second time (in doesNotFit). Yielded
+	// workers must not be modified.
+	Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error)
 }
 
 type scheduler struct {
@@ -157,7 +163,7 @@ func New(source WorkerSource, opts ...Option) Scheduler {
 // compute-resource utilization. Spreading across the warm pool avoids hotspots
 // until autoscaling reclaims idle workers.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
-	workers, err := s.source.Workers()
+	workers, err := s.source.Matching(workercache.Filter{Nodes: constraints.RequiredNodes})
 	if err != nil {
 		return Placement{}, fmt.Errorf("while listing workers: %w", err)
 	}
@@ -167,7 +173,7 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		bestFidelity ateapi.SnapshotFidelity
 		candidates   []candidate
 	)
-	for _, worker := range workers {
+	for worker := range workers {
 		if !matchesStatic(worker, constraints) {
 			continue
 		}
@@ -221,10 +227,10 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 // workers.
 //
 // TODO(#198): check WorkerPool sizes too.
-func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
+func doesNotFit(workers iter.Seq[*ateapi.Worker], constraints Constraints) bool {
 	minFidelity := constraints.effectiveMinFidelity()
 	eligible := false
-	for _, worker := range workers {
+	for worker := range workers {
 		// A DRAINING worker never takes actors again, so its size is
 		// irrelevant.
 		if worker.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING {

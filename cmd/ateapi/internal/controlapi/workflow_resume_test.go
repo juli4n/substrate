@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"slices"
 	"strings"
@@ -4013,4 +4014,6 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 
 type staticFleet []*ateapi.Worker
 
-func (f staticFleet) Workers() ([]*ateapi.Worker, error) { return f, nil }
+func (f staticFleet) Matching(workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
+	return slices.Values(f), nil
+}

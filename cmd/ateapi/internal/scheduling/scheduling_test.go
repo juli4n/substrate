@@ -17,10 +17,15 @@ package scheduling
 import (
 	"context"
 	"errors"
+	"iter"
 	"math"
+	"slices"
 	"testing"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/store"
+	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/protobuf/proto"
@@ -850,7 +855,9 @@ func TestApplies(t *testing.T) {
 
 type fleet []*ateapi.Worker
 
-func (f fleet) Workers() ([]*ateapi.Worker, error) { return f, nil }
+func (f fleet) Matching(workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
+	return slices.Values(f), nil
+}
 
 func worker(pod, class, node string, lbls map[string]string, opts ...func(*ateapi.Worker)) *ateapi.Worker {
 	w := &ateapi.Worker{
@@ -1128,5 +1135,111 @@ func TestHasRoomBooksRuntimeOverhead(t *testing.T) {
 	}
 	if !s.HasRoom(roomy, constraints) {
 		t.Error("HasRoom() = false with room for the actor and its overhead, want true")
+	}
+}
+
+type recordingSource struct {
+	workers   []*ateapi.Worker
+	gotFilter workercache.Filter
+}
+
+func (r *recordingSource) Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
+	r.gotFilter = workercache.Filter{Nodes: slices.Clone(filter.Nodes)}
+	return slices.Values(r.workers), nil
+}
+
+func TestSchedule_PassesRequiredNodesToSource(t *testing.T) {
+	src := &recordingSource{
+		workers: []*ateapi.Worker{
+			worker("w-a", "gvisor", "node-a", nil),
+			worker("w-b", "gvisor", "node-b", nil),
+		},
+	}
+	s := New(src)
+	got, err := s.Schedule(context.Background(), Constraints{RequiredNodes: []string{"node-b"}})
+	if err != nil {
+		t.Fatalf("Schedule() error = %v", err)
+	}
+	if got.Worker.GetWorkerPod() != "w-b" {
+		t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), "w-b")
+	}
+	if !slices.Equal(src.gotFilter.Nodes, []string{"node-b"}) {
+		t.Fatalf("Matching() filter.Nodes = %v, want [node-b]", src.gotFilter.Nodes)
+	}
+}
+
+type staticCacheStore struct {
+	workers []*ateapi.Worker
+}
+
+func (s *staticCacheStore) WatchWorkers(context.Context) (*store.WorkerWatch, error) {
+	return store.NewWorkerWatch(make(chan store.WorkerEvent), func() {}), nil
+}
+
+func (s *staticCacheStore) ListWorkers(context.Context, store.ListOptions) (store.ListResponse[*ateapi.Worker], error) {
+	return store.ListResponse[*ateapi.Worker]{Items: s.workers}, nil
+}
+
+// TestSchedule_WithWorkerCache exercises Schedule and its 2-pass doesNotFit
+// path end to end through a real *workercache.Cache.
+func TestSchedule_WithWorkerCache(t *testing.T) {
+	named := func(pod, class, node string, lbls map[string]string, opts ...func(*ateapi.Worker)) *ateapi.Worker {
+		w := worker(pod, class, node, lbls, opts...)
+		w.Metadata = &ateapi.ResourceMetadata{Name: "uid-" + pod, Version: 1}
+		return w
+	}
+
+	ws := []*ateapi.Worker{
+		named("w-small-gvisor", "gvisor", "node-a", map[string]string{"pool": "a"}, withCapacity(1000, 1<<30)),
+		named("w-full-gvisor", "gvisor", "node-b", map[string]string{"pool": "b"}, withCapacity(4000, 4<<30), assigned("demo", "a")),
+		named("w-free-microvm", "microvm", "node-c", map[string]string{"pool": "a"}, withCapacity(4000, 4<<30)),
+	}
+	cache := workercache.New(&staticCacheStore{workers: ws}, time.Hour)
+	if err := cache.Start(t.Context()); err != nil {
+		t.Fatalf("cache.Start: %v", err)
+	}
+	s := New(cache, WithIntn(firstIntn))
+
+	// Unpinned multi-pool placement picks the matching class + pool.
+	got, err := s.Schedule(t.Context(), Constraints{
+		SandboxClass:     "microvm",
+		TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "a"}),
+		Limits:           resources.CPUMemory(2000, 0),
+	})
+	if err != nil {
+		t.Fatalf("Schedule(microvm, pool=a) error = %v", err)
+	}
+	if got.Worker.GetWorkerPod() != "w-free-microvm" {
+		t.Fatalf("Schedule(microvm, pool=a) = %q, want w-free-microvm", got.Worker.GetWorkerPod())
+	}
+
+	// 2-pass doesNotFit on unpinned group iterator yields ErrDoesNotFit.
+	_, err = s.Schedule(t.Context(), Constraints{
+		SandboxClass:     "gvisor",
+		TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "a"}),
+		Limits:           resources.CPUMemory(2000, 0),
+	})
+	if !errors.Is(err, ErrDoesNotFit) {
+		t.Fatalf("Schedule(gvisor, pool=a, 2000m) error = %v, want ErrDoesNotFit", err)
+	}
+
+	// 2-pass doesNotFit on pinned byNode iterator yields ErrNoCapacity when the worker fits when empty.
+	_, err = s.Schedule(t.Context(), Constraints{
+		RequiredNodes: []string{"node-b"},
+		SandboxClass:  "gvisor",
+		Limits:        resources.CPUMemory(2000, 0),
+	})
+	if !errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrDoesNotFit) {
+		t.Fatalf("Schedule(node-b, 2000m) error = %v, want ErrNoCapacity (not ErrDoesNotFit)", err)
+	}
+
+	// 2-pass doesNotFit on pinned byNode iterator yields ErrDoesNotFit when the actor exceeds node-a's capacity.
+	_, err = s.Schedule(t.Context(), Constraints{
+		RequiredNodes: []string{"node-a"},
+		SandboxClass:  "gvisor",
+		Limits:        resources.CPUMemory(2000, 0),
+	})
+	if !errors.Is(err, ErrDoesNotFit) {
+		t.Fatalf("Schedule(node-a, 2000m) error = %v, want ErrDoesNotFit", err)
 	}
 }
