@@ -855,8 +855,14 @@ func TestApplies(t *testing.T) {
 
 type fleet []*ateapi.Worker
 
-func (f fleet) Matching(workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
-	return slices.Values(f), nil
+func (f fleet) Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
+	return func(yield func(*ateapi.Worker) bool) {
+		for _, w := range f {
+			if filter.Matches(w) && !yield(w) {
+				return
+			}
+		}
+	}, nil
 }
 
 func worker(pod, class, node string, lbls map[string]string, opts ...func(*ateapi.Worker)) *ateapi.Worker {
@@ -1144,19 +1150,31 @@ type recordingSource struct {
 }
 
 func (r *recordingSource) Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
-	r.gotFilter = workercache.Filter{Nodes: slices.Clone(filter.Nodes)}
-	return slices.Values(r.workers), nil
+	r.gotFilter = workercache.Filter{
+		Nodes:            slices.Clone(filter.Nodes),
+		SandboxClass:     filter.SandboxClass,
+		TemplateSelector: filter.TemplateSelector,
+		ActorSelector:    filter.ActorSelector,
+	}
+	return fleet(r.workers).Matching(filter)
 }
 
-func TestSchedule_PassesRequiredNodesToSource(t *testing.T) {
+func TestSchedule_PassesFilterToSource(t *testing.T) {
+	tmplSel := labels.SelectorFromSet(labels.Set{"pool": "a"})
+	actorSel := labels.SelectorFromSet(labels.Set{"tier": "1"})
 	src := &recordingSource{
 		workers: []*ateapi.Worker{
-			worker("w-a", "gvisor", "node-a", nil),
-			worker("w-b", "gvisor", "node-b", nil),
+			worker("w-a", "gvisor", "node-a", map[string]string{"pool": "a", "tier": "1"}),
+			worker("w-b", "gvisor", "node-b", map[string]string{"pool": "a", "tier": "1"}),
 		},
 	}
 	s := New(src)
-	got, err := s.Schedule(context.Background(), Constraints{RequiredNodes: []string{"node-b"}})
+	got, err := s.Schedule(context.Background(), Constraints{
+		RequiredNodes:    []string{"node-b"},
+		SandboxClass:     "gvisor",
+		TemplateSelector: tmplSel,
+		ActorSelector:    actorSel,
+	})
 	if err != nil {
 		t.Fatalf("Schedule() error = %v", err)
 	}
@@ -1164,7 +1182,16 @@ func TestSchedule_PassesRequiredNodesToSource(t *testing.T) {
 		t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), "w-b")
 	}
 	if !slices.Equal(src.gotFilter.Nodes, []string{"node-b"}) {
-		t.Fatalf("Matching() filter.Nodes = %v, want [node-b]", src.gotFilter.Nodes)
+		t.Errorf("Matching() filter.Nodes = %v, want [node-b]", src.gotFilter.Nodes)
+	}
+	if src.gotFilter.SandboxClass != "gvisor" {
+		t.Errorf("Matching() filter.SandboxClass = %q, want gvisor", src.gotFilter.SandboxClass)
+	}
+	if src.gotFilter.TemplateSelector == nil || src.gotFilter.TemplateSelector.String() != tmplSel.String() {
+		t.Errorf("Matching() filter.TemplateSelector = %v, want %v", src.gotFilter.TemplateSelector, tmplSel)
+	}
+	if src.gotFilter.ActorSelector == nil || src.gotFilter.ActorSelector.String() != actorSel.String() {
+		t.Errorf("Matching() filter.ActorSelector = %v, want %v", src.gotFilter.ActorSelector, actorSel)
 	}
 }
 

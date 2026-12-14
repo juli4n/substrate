@@ -24,12 +24,21 @@ import (
 )
 
 func testWorker(name, node string, version int64) *ateapi.Worker {
-	return &ateapi.Worker{
+	return testTypedWorker(name, node, "gvisor", map[string]string{"pool": "p0", "tier": "1"}, version)
+}
+
+func testTypedWorker(name, node, class string, lbls map[string]string, version int64) *ateapi.Worker {
+	w := &ateapi.Worker{
 		Metadata:  &ateapi.ResourceMetadata{Name: name, Version: version},
 		WorkerPod: name,
 		NodeName:  node,
+		Labels:    lbls,
 		Status:    &ateapi.WorkerStatus{},
 	}
+	if class != "" {
+		w.Status.SandboxClasses = []*ateapi.WorkerSandboxClass{{SandboxClass: class}}
+	}
+	return w
 }
 
 func TestDrainEvents(t *testing.T) {
@@ -73,26 +82,75 @@ func TestDrainEvents(t *testing.T) {
 	}
 }
 
+func TestWorkerGroupKey_NoCollisions(t *testing.T) {
+	pairs := [][2]string{
+		{
+			workerGroupKey("gvisor\x00a\x001", nil),
+			workerGroupKey("gvisor", map[string]string{"a": "1"}),
+		},
+		{
+			workerGroupKey("gvisor", map[string]string{"a": "1\x00b\x002"}),
+			workerGroupKey("gvisor", map[string]string{"a": "1", "b": "2"}),
+		},
+		{
+			workerGroupKey("1:6:gvisor1:a1:1", nil),
+			workerGroupKey("gvisor", map[string]string{"a": "1"}),
+		},
+		{
+			workerGroupKey("gvisor", map[string]string{"a:b": "c"}),
+			workerGroupKey("gvisor", map[string]string{"a": "b:c"}),
+		},
+	}
+	for i, p := range pairs {
+		if p[0] == p[1] {
+			t.Errorf("pair %d collided on key %q", i, p[0])
+		}
+	}
+}
+
 func TestApplyBatch_SnapshotRebuilds(t *testing.T) {
 	c := New(nil, time.Hour)
-	e0 := &workerEntry{}
-	e0.worker.Store(testWorker("w-0", "node-a", 1))
+	e0 := newWorkerEntry(testTypedWorker("w-0", "node-a", "", map[string]string{"pool": "p0"}, 1))
 	c.entries["w-0"] = e0
 	initialSnap := buildSnapshot(c.entries, nil)
 	c.snap.Store(initialSnap)
 	c.ready.Store(true)
 
-	// Hot same-node updates and replays must not rebuild the snapshot.
+	// Hot same-node, same-class, same-labels updates and replays must not rebuild the snapshot.
 	c.applyBatch([]store.WorkerEvent{
-		{Type: store.WorkerEventUpdated, Worker: testWorker("w-0", "node-a", 2)},
-		{Type: store.WorkerEventUpdated, Worker: testWorker("w-0", "node-a", 2)},
-		{Type: store.WorkerEventUpdated, Worker: testWorker("w-0", "node-a", 1)},
+		{Type: store.WorkerEventUpdated, Worker: testTypedWorker("w-0", "node-a", "", map[string]string{"pool": "p0"}, 2)},
+		{Type: store.WorkerEventUpdated, Worker: testTypedWorker("w-0", "node-a", "", map[string]string{"pool": "p0"}, 2)},
+		{Type: store.WorkerEventUpdated, Worker: testTypedWorker("w-0", "node-a", "", map[string]string{"pool": "p0"}, 1)},
 	})
 	if c.snap.Load() != initialSnap {
-		t.Fatal("applyBatch() rebuilt snapshot on same-node updates")
+		t.Fatal("applyBatch() rebuilt snapshot on non-structural updates")
 	}
 	if got := e0.worker.Load().GetMetadata().GetVersion(); got != 2 {
 		t.Fatalf("w-0 version = %d, want 2", got)
+	}
+
+	// Registering a sandbox class is structural and rebuilds the snapshot.
+	c.applyBatch([]store.WorkerEvent{
+		{Type: store.WorkerEventUpdated, Worker: testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p0"}, 3)},
+	})
+	afterRegister := c.snap.Load()
+	if afterRegister == initialSnap {
+		t.Fatal("applyBatch() did not rebuild snapshot after sandbox class changed")
+	}
+	if len(afterRegister.groups) != 1 || afterRegister.groups[0].sandboxClass != "gvisor" {
+		t.Fatalf("groups after register = %+v, want 1 gvisor group", afterRegister.groups)
+	}
+
+	// Changing labels is structural and moves the worker to a new group.
+	c.applyBatch([]store.WorkerEvent{
+		{Type: store.WorkerEventUpdated, Worker: testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p1"}, 4)},
+	})
+	afterRelabel := c.snap.Load()
+	if afterRelabel == afterRegister {
+		t.Fatal("applyBatch() did not rebuild snapshot after labels changed")
+	}
+	if len(afterRelabel.groups) != 1 || afterRelabel.groups[0].labels["pool"] != "p1" {
+		t.Fatalf("groups after relabel = %+v, want pool=p1", afterRelabel.groups)
 	}
 
 	// A burst of creates publishes one snapshot containing all of them.
@@ -105,7 +163,7 @@ func TestApplyBatch_SnapshotRebuilds(t *testing.T) {
 	}
 	c.applyBatch(creates)
 	afterCreates := c.snap.Load()
-	if afterCreates == initialSnap {
+	if afterCreates == afterRelabel {
 		t.Fatal("applyBatch() did not publish a new snapshot after creates")
 	}
 	if got := len(afterCreates.all); got != 11 {
@@ -113,6 +171,9 @@ func TestApplyBatch_SnapshotRebuilds(t *testing.T) {
 	}
 	if got := len(afterCreates.byNode["node-b"]); got != 10 {
 		t.Fatalf("len(snap.byNode[node-b]) = %d, want 10", got)
+	}
+	if got := len(afterCreates.groups); got != 2 {
+		t.Fatalf("len(snap.groups) = %d, want 2", got)
 	}
 }
 
@@ -123,20 +184,18 @@ func TestApplyBatch_VersionAndUIDFencing(t *testing.T) {
 		seen = append(seen, w.GetMetadata().GetVersion())
 	})
 
-	wInit := testWorker("w-0", "node-a", 1)
+	wInit := testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p0"}, 1)
 	wInit.Metadata.Uid = "uid-1"
-	e0 := &workerEntry{}
-	e0.worker.Store(wInit)
-	c.entries["w-0"] = e0
+	c.entries["w-0"] = newWorkerEntry(wInit)
 	c.snap.Store(buildSnapshot(c.entries, nil))
 	c.ready.Store(true)
 
 	// Single out-of-order batch: v5 wins, older v3/v4 and duplicate v5 (same UID) are ignored.
-	w5 := testWorker("w-0", "node-a", 5)
+	w5 := testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p0"}, 5)
 	w5.Metadata.Uid = "uid-1"
-	w3 := testWorker("w-0", "node-a", 3)
+	w3 := testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p0"}, 3)
 	w3.Metadata.Uid = "uid-1"
-	w4 := testWorker("w-0", "node-a", 4)
+	w4 := testTypedWorker("w-0", "node-a", "gvisor", map[string]string{"pool": "p0"}, 4)
 	w4.Metadata.Uid = "uid-1"
 	c.applyBatch([]store.WorkerEvent{
 		{Type: store.WorkerEventUpdated, Worker: w5},
@@ -152,9 +211,9 @@ func TestApplyBatch_VersionAndUIDFencing(t *testing.T) {
 	}
 
 	// A recreated worker with a different UID at the same version is NOT skipped as a replay.
-	w1Old := testWorker("w-recreated", "node-a", 1)
+	w1Old := testTypedWorker("w-recreated", "node-a", "gvisor", nil, 1)
 	w1Old.Metadata.Uid = "uid-old"
-	w1New := testWorker("w-recreated", "node-a", 1)
+	w1New := testTypedWorker("w-recreated", "node-a", "gvisor", nil, 1)
 	w1New.Metadata.Uid = "uid-new"
 	c.applyBatch([]store.WorkerEvent{
 		{Type: store.WorkerEventCreated, Worker: w1Old},
@@ -165,8 +224,8 @@ func TestApplyBatch_VersionAndUIDFencing(t *testing.T) {
 	}
 
 	// Unversioned (version 0) updates still apply.
-	wZeroA := testWorker("w-zero", "node-a", 0)
-	wZeroB := testWorker("w-zero", "node-a", 0)
+	wZeroA := testTypedWorker("w-zero", "node-a", "gvisor", nil, 0)
+	wZeroB := testTypedWorker("w-zero", "node-a", "gvisor", nil, 0)
 	wZeroB.Status.Allocated = &ateapi.WorkerResources{Actors: 2}
 	c.applyBatch([]store.WorkerEvent{
 		{Type: store.WorkerEventCreated, Worker: wZeroA},
@@ -181,11 +240,11 @@ func BenchmarkApplyBatch(b *testing.B) {
 	const fleetSize = 10000
 	newSeeded := func() *Cache {
 		c := New(nil, time.Hour)
+		classes := []string{"gvisor", "microvm"}
 		for i := range fleetSize {
 			name := fmt.Sprintf("w-%d", i)
-			e := &workerEntry{}
-			e.worker.Store(testWorker(name, fmt.Sprintf("node-%d", i/4), 1))
-			c.entries[name] = e
+			pool := fmt.Sprintf("pool-%d", i%20)
+			c.entries[name] = newWorkerEntry(testTypedWorker(name, fmt.Sprintf("node-%d", i/4), classes[i%2], map[string]string{"pool": pool, "tier": "1"}, 1))
 		}
 		c.snap.Store(buildSnapshot(c.entries, nil))
 		c.ready.Store(true)
@@ -194,13 +253,15 @@ func BenchmarkApplyBatch(b *testing.B) {
 
 	b.Run("hot-updates/batch=100", func(b *testing.B) {
 		c := newSeeded()
+		classes := []string{"gvisor", "microvm"}
 		var batches [2][]store.WorkerEvent
 		for p := range batches {
 			batches[p] = make([]store.WorkerEvent, 100)
 			for i := range batches[p] {
+				pool := fmt.Sprintf("pool-%d", i%20)
 				batches[p][i] = store.WorkerEvent{
 					Type:   store.WorkerEventUpdated,
-					Worker: testWorker(fmt.Sprintf("w-%d", i), fmt.Sprintf("node-%d", i/4), 2),
+					Worker: testTypedWorker(fmt.Sprintf("w-%d", i), fmt.Sprintf("node-%d", i/4), classes[i%2], map[string]string{"pool": pool, "tier": "1"}, 2),
 				}
 			}
 		}

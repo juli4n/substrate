@@ -30,6 +30,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"google.golang.org/protobuf/testing/protocmp"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
@@ -878,9 +879,10 @@ func TestCache_Matching_ByNodeAndMutations(t *testing.T) {
 }
 
 func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
+	classes := []string{"gvisor", "microvm"}
 	initial := make([]*ateapi.Worker, 20)
 	for i := range initial {
-		initial[i] = makeWorkerOnNode("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), 1)
+		initial[i] = makeTypedWorker("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), classes[i%2], map[string]string{"pool": fmt.Sprintf("p%d", i%2)}, 1)
 	}
 	fs := newFakeStore(initial...)
 	c := workercache.New(fs, time.Hour)
@@ -895,7 +897,13 @@ func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			node := fmt.Sprintf("node-%d", id)
+			class := classes[id%2]
+			pool := fmt.Sprintf("p%d", id%2)
 			nodeFilter := workercache.Filter{Nodes: []string{node}}
+			groupFilter := workercache.Filter{
+				SandboxClass:     class,
+				TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": pool}),
+			}
 			for {
 				select {
 				case <-done:
@@ -910,7 +918,15 @@ func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
 				if seq, err := c.Matching(nodeFilter); err == nil {
 					for w := range seq {
 						if w.GetNodeName() != node {
-							t.Errorf("Matching(%q) yielded worker on %q", node, w.GetNodeName())
+							t.Errorf("Matching(node=%q) yielded worker on %q", node, w.GetNodeName())
+							return
+						}
+					}
+				}
+				if seq, err := c.Matching(groupFilter); err == nil {
+					for w := range seq {
+						if !groupFilter.Matches(w) {
+							t.Errorf("Matching(group=%s/%s) yielded non-matching worker %q", class, pool, w.GetWorkerPod())
 							return
 						}
 					}
@@ -922,19 +938,20 @@ func TestCache_ConcurrentReadsAndUpdates(t *testing.T) {
 
 	for v := int64(2); v <= 50; v++ {
 		i := int(v % 20)
-		w := makeWorkerOnNode("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), v)
+		w := makeTypedWorker("ns", fmt.Sprintf("pod-%d", i), fmt.Sprintf("node-%d", i%4), classes[i%2], map[string]string{"pool": fmt.Sprintf("p%d", i%2)}, v)
 		w.Status.Allocated = &ateapi.WorkerResources{Actors: int32(v)}
 		fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w})
 	}
-	wNew := makeWorkerOnNode("ns", "pod-extra", "node-0", 1)
+	wNew := makeTypedWorker("ns", "pod-extra", "node-0", "", map[string]string{"pool": "p0"}, 1)
 	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: wNew})
-	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeWorkerOnNode("ns", "pod-extra", "node-1", 2)})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: makeTypedWorker("ns", "pod-extra", "node-1", "gvisor", map[string]string{"pool": "p1"}, 2)})
 	fs.send(store.WorkerEvent{
 		Type:   store.WorkerEventDeleted,
 		Worker: &ateapi.Worker{Metadata: &ateapi.ResourceMetadata{Name: workerName("ns", "pod-extra")}},
 	})
+	c.Forget(workerName("ns", "pod-19"))
 
-	sentinel := makeWorkerOnNode("ns", "pod-sentinel", "node-0", 1)
+	sentinel := makeTypedWorker("ns", "pod-sentinel", "node-0", "gvisor", map[string]string{"pool": "p0"}, 1)
 	fs.send(store.WorkerEvent{Type: store.WorkerEventCreated, Worker: sentinel})
 	eventually(t, func() bool {
 		_, err := c.Worker(workerName("ns", "pod-sentinel"))
@@ -982,5 +999,164 @@ func TestCache_OutOfOrderBatchFencesOlderVersions(t *testing.T) {
 	}
 	if diff := cmp.Diff([]int64{1, 5}, h.versions(workerName("ns", "pod1"))); diff != "" {
 		t.Errorf("pod1 handler versions (-want +got):\n%s", diff)
+	}
+}
+
+func makeTypedWorker(namespace, pod, node, class string, lbls map[string]string, version int64) *ateapi.Worker {
+	w := makeWorkerOnNode(namespace, pod, node, version)
+	w.Labels = lbls
+	if class != "" {
+		w.Status.SandboxClasses = []*ateapi.WorkerSandboxClass{{SandboxClass: class}}
+	}
+	return w
+}
+
+func TestCache_Matching_ByClassLabelsAndStructuralUpdates(t *testing.T) {
+	w0 := makeTypedWorker("ns", "pod-0", "node-1", "gvisor", map[string]string{"pool": "a", "tier": "1"}, 1)
+	w1 := makeTypedWorker("ns", "pod-1", "node-1", "microvm", map[string]string{"pool": "a", "tier": "1"}, 1)
+	w2 := makeTypedWorker("ns", "pod-2", "node-2", "gvisor", map[string]string{"pool": "b", "tier": "1"}, 1)
+	w3 := makeTypedWorker("ns", "pod-3", "node-2", "gvisor", map[string]string{"pool": "a", "tier": "2"}, 1)
+	w4 := makeTypedWorker("ns", "pod-4", "node-3", "gvisor", map[string]string{"pool": "a", "tier": "1"}, 1)
+	w5 := makeTypedWorker("ns", "pod-5", "node-3", "", map[string]string{"pool": "a", "tier": "1"}, 1) // unregistered
+	w6 := makeTypedWorker("ns", "pod-6", "node-4", "gvisor", nil, 1)                                   // nil labels
+
+	fs := newFakeStore(w0, w1, w2, w3, w4, w5, w6)
+	c := workercache.New(fs, time.Hour)
+	if err := c.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	poolA := labels.SelectorFromSet(labels.Set{"pool": "a"})
+	tier1 := labels.SelectorFromSet(labels.Set{"tier": "1"})
+	notPoolA, err := labels.Parse("pool!=a")
+	if err != nil {
+		t.Fatalf("labels.Parse: %v", err)
+	}
+	hasPool, err := labels.Parse("pool")
+	if err != nil {
+		t.Fatalf("labels.Parse: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		filter workercache.Filter
+		want   []*ateapi.Worker
+	}{
+		{
+			name:   "empty filter yields all workers",
+			filter: workercache.Filter{},
+			want:   []*ateapi.Worker{w0, w1, w2, w3, w4, w5, w6},
+		},
+		{
+			name:   "empty selectors behave as unconstrained",
+			filter: workercache.Filter{TemplateSelector: labels.Everything(), ActorSelector: labels.Everything()},
+			want:   []*ateapi.Worker{w0, w1, w2, w3, w4, w5, w6},
+		},
+		{
+			name:   "labels.Nothing template selector yields empty",
+			filter: workercache.Filter{TemplateSelector: labels.Nothing()},
+			want:   nil,
+		},
+		{
+			name:   "labels.Nothing actor selector yields empty",
+			filter: workercache.Filter{ActorSelector: labels.Nothing()},
+			want:   nil,
+		},
+		{
+			name:   "labels.Nothing combined with node yields empty",
+			filter: workercache.Filter{Nodes: []string{"node-1"}, TemplateSelector: labels.Nothing()},
+			want:   nil,
+		},
+		{
+			name:   "inequality selector matches nil labels too",
+			filter: workercache.Filter{TemplateSelector: notPoolA},
+			want:   []*ateapi.Worker{w2, w6},
+		},
+		{
+			name:   "exists selector excludes nil labels",
+			filter: workercache.Filter{SandboxClass: "gvisor", TemplateSelector: hasPool},
+			want:   []*ateapi.Worker{w0, w2, w3, w4},
+		},
+		{
+			name:   "sandbox class only",
+			filter: workercache.Filter{SandboxClass: "gvisor"},
+			want:   []*ateapi.Worker{w0, w2, w3, w4, w6},
+		},
+		{
+			name:   "template selector only spans classes",
+			filter: workercache.Filter{TemplateSelector: poolA},
+			want:   []*ateapi.Worker{w0, w1, w3, w4, w5},
+		},
+		{
+			name:   "sandbox class and both selectors",
+			filter: workercache.Filter{SandboxClass: "gvisor", TemplateSelector: poolA, ActorSelector: tier1},
+			want:   []*ateapi.Worker{w0, w4},
+		},
+		{
+			name:   "single node combined with class and selector",
+			filter: workercache.Filter{Nodes: []string{"node-1"}, SandboxClass: "gvisor", TemplateSelector: poolA},
+			want:   []*ateapi.Worker{w0},
+		},
+		{
+			name:   "multiple nodes combined with class and selector",
+			filter: workercache.Filter{Nodes: []string{"node-1", "node-2", "node-1"}, SandboxClass: "gvisor", TemplateSelector: poolA},
+			want:   []*ateapi.Worker{w0, w3},
+		},
+	}
+
+	allWorkers := []*ateapi.Worker{w0, w1, w2, w3, w4, w5, w6}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectMatching(t, c, tc.filter)
+			if diff := cmp.Diff(tc.want, got, protocmp.Transform(), workerSortOpt); diff != "" {
+				t.Errorf("Matching(%+v) mismatch (-want +got):\n%s", tc.filter, diff)
+			}
+			// Verify Filter.Matches agrees with Cache.Matching on every worker.
+			var wantFromMatches []*ateapi.Worker
+			for _, w := range allWorkers {
+				if tc.filter.Matches(w) {
+					wantFromMatches = append(wantFromMatches, w)
+				}
+			}
+			if diff := cmp.Diff(wantFromMatches, got, protocmp.Transform(), workerSortOpt); diff != "" {
+				t.Errorf("Filter.Matches disagrees with Cache.Matching (-Matches +Cache):\n%s", diff)
+			}
+		})
+	}
+
+	// Mutating filter.Nodes after Matching returns must not affect iteration.
+	nodes := []string{"node-1", "node-2"}
+	seqNodes, err := c.Matching(workercache.Filter{Nodes: nodes, SandboxClass: "gvisor", TemplateSelector: poolA})
+	if err != nil {
+		t.Fatalf("Matching(nodes): %v", err)
+	}
+	nodes[0] = "node-3"
+	nodes[1] = "node-4"
+	if diff := cmp.Diff([]*ateapi.Worker{w0, w3}, slices.Collect(seqNodes), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("Matching(nodes) affected by caller slice mutation (-want +got):\n%s", diff)
+	}
+
+	// Capture an iterator before w5 registers as gvisor and w2 relabels from pool=b to pool=a.
+	gvisorPoolA := workercache.Filter{SandboxClass: "gvisor", TemplateSelector: poolA, ActorSelector: tier1}
+	beforeChange, err := c.Matching(gvisorPoolA)
+	if err != nil {
+		t.Fatalf("Matching: %v", err)
+	}
+
+	w5Registered := makeTypedWorker("ns", "pod-5", "node-3", "gvisor", map[string]string{"pool": "a", "tier": "1"}, 2)
+	w2Relabeled := makeTypedWorker("ns", "pod-2", "node-2", "gvisor", map[string]string{"pool": "a", "tier": "1"}, 2)
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w5Registered})
+	fs.send(store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w2Relabeled})
+
+	eventually(t, func() bool {
+		return len(collectMatching(t, c, gvisorPoolA)) == 4
+	}, 2*time.Second)
+
+	// The pre-change iterator must still yield only the pre-change matching workers.
+	if diff := cmp.Diff([]*ateapi.Worker{w0, w4}, slices.Collect(beforeChange), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("pre-change Matching snapshot drifted (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]*ateapi.Worker{w0, w2Relabeled, w4, w5Registered}, collectMatching(t, c, gvisorPoolA), protocmp.Transform(), workerSortOpt); diff != "" {
+		t.Errorf("post-change Matching mismatch (-want +got):\n%s", diff)
 	}
 }

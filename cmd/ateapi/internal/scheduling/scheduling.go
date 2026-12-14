@@ -23,7 +23,6 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"slices"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
@@ -125,10 +124,10 @@ type Scheduler interface {
 
 // WorkerSource provides read access to the worker fleet.
 type WorkerSource interface {
-	// Matching returns a reusable iterator over workers matching filter. Filter
-	// is a superset hint, so the source may yield extra workers. Schedule may
-	// iterate the returned sequence a second time (in doesNotFit). Yielded
-	// workers must not be modified.
+	// Matching returns an exact, reusable iterator over workers satisfying
+	// filter. Schedule relies on Matching enforcing filter and may iterate the
+	// returned sequence a second time (in doesNotFit). Yielded workers must
+	// not be modified.
 	Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error)
 }
 
@@ -157,13 +156,22 @@ func New(source WorkerSource, opts ...Option) Scheduler {
 	return s
 }
 
+func constraintsFilter(c Constraints) workercache.Filter {
+	return workercache.Filter{
+		Nodes:            c.RequiredNodes,
+		SandboxClass:     c.SandboxClass,
+		TemplateSelector: c.TemplateSelector,
+		ActorSelector:    c.ActorSelector,
+	}
+}
+
 // Schedule filters the fleet in a single pass for the highest-fidelity
 // candidates with room, samples two at random (power of two choices), and
 // returns the less-loaded one, where load is the higher of actor-slot and
 // compute-resource utilization. Spreading across the warm pool avoids hotspots
 // until autoscaling reclaims idle workers.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
-	workers, err := s.source.Matching(workercache.Filter{Nodes: constraints.RequiredNodes})
+	workers, err := s.source.Matching(constraintsFilter(constraints))
 	if err != nil {
 		return Placement{}, fmt.Errorf("while listing workers: %w", err)
 	}
@@ -174,7 +182,7 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		candidates   []candidate
 	)
 	for worker := range workers {
-		if !matchesStatic(worker, constraints) {
+		if worker.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_ACTIVE || !matchesAfterFilter(worker, constraints) {
 			continue
 		}
 		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
@@ -236,9 +244,9 @@ func doesNotFit(workers iter.Seq[*ateapi.Worker], constraints Constraints) bool 
 		if worker.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_DRAINING {
 			continue
 		}
-		// Skip a worker that is unregistered or fails the other constraints.
+		// Skip a worker that is unregistered or lacks required capabilities.
 		// Its state is ignored, so an UNAVAILABLE worker still counts.
-		if !matchesStaticAnyState(worker, constraints) {
+		if !matchesAfterFilter(worker, constraints) {
 			continue
 		}
 		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
@@ -329,36 +337,23 @@ func Registered(worker *ateapi.Worker) bool {
 	return worker.GetStatus().GetRegisteredEpoch() != 0 && hardware.SandboxClass(worker.GetStatus()) != ""
 }
 
-// matchesStaticAnyState reports whether a registered worker satisfies the
-// non-runtime, non-capacity constraints in any state.
-func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool {
+// matchesAfterFilter checks the non-runtime, non-capacity constraints not
+// enforced by workercache.Filter.
+func matchesAfterFilter(worker *ateapi.Worker, constraints Constraints) bool {
 	if !Registered(worker) {
 		return false
 	}
+	if constraints.RequiredCapabilities.Empty() {
+		return true
+	}
 	workerClass := hardware.SandboxClass(worker.GetStatus())
-	if constraints.SandboxClass != "" && workerClass != constraints.SandboxClass {
-		return false
-	}
-	if len(constraints.RequiredNodes) > 0 && !slices.Contains(constraints.RequiredNodes, worker.GetNodeName()) {
-		return false
-	}
-	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass) {
-		return false
-	}
-	set := labels.Set(worker.GetLabels())
-	if constraints.TemplateSelector != nil && !constraints.TemplateSelector.Matches(set) {
-		return false
-	}
-	return constraints.ActorSelector == nil || constraints.ActorSelector.Matches(set)
-}
-
-func matchesStatic(worker *ateapi.Worker, constraints Constraints) bool {
-	return worker.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_ACTIVE &&
-		matchesStaticAnyState(worker, constraints)
+	return constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass)
 }
 
 func (s *scheduler) Applies(worker *ateapi.Worker, constraints Constraints) bool {
-	if !matchesStatic(worker, constraints) {
+	if worker.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_ACTIVE ||
+		!matchesAfterFilter(worker, constraints) ||
+		!constraintsFilter(constraints).Matches(worker) {
 		return false
 	}
 	_, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())

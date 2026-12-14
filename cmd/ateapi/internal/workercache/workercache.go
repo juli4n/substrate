@@ -14,8 +14,8 @@
 
 // Package workercache maintains an in-memory view of all workers, kept current
 // via store.Interface.WatchWorkers. Reads use a lock-free atomic snapshot with
-// a by-node index so scheduling can iterate matching workers without copying
-// the fleet or blocking on watch updates.
+// by-node and (sandbox class, labels) group indices so scheduling can iterate
+// matching workers without copying the fleet or blocking on watch updates.
 package workercache
 
 import (
@@ -23,13 +23,18 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
+	"go.ate.dev/substrate/internal/hardware"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
@@ -48,18 +53,86 @@ const (
 	maxEventBatch = 128
 )
 
-// workerEntry holds the latest version of one worker so status and allocation
-// updates swap a single atomic pointer without rebuilding the fleet snapshot.
+// workerEntry holds the latest version of one worker along with the immutable
+// structural attributes it is indexed under. Status and allocation updates swap
+// worker atomically without rebuilding the fleet snapshot; any structural
+// change allocates a new workerEntry so readers on older snapshots see a
+// consistent node, sandbox class, and label set.
 type workerEntry struct {
-	worker atomic.Pointer[ateapi.Worker]
+	worker       atomic.Pointer[ateapi.Worker]
+	node         string
+	sandboxClass string
+	labels       labels.Set
+	groupKey     string
+}
+
+func newWorkerEntry(w *ateapi.Worker) *workerEntry {
+	class := hardware.SandboxClass(w.GetStatus())
+	lbls := w.GetLabels()
+	e := &workerEntry{
+		node:         w.GetNodeName(),
+		sandboxClass: class,
+		labels:       labels.Set(lbls),
+		groupKey:     workerGroupKey(class, lbls),
+	}
+	e.worker.Store(w)
+	return e
+}
+
+func workerGroupKey(sandboxClass string, lbls map[string]string) string {
+	if len(lbls) == 0 {
+		return "0:" + sandboxClass
+	}
+	var keyBuf [8]string
+	keys := keyBuf[:0]
+	for k := range lbls {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	// Prefix with label count and length-prefix each field so arbitrary
+	// characters cannot collide across sandboxClass, keys, or values.
+	size := len(sandboxClass) + 16
+	for _, k := range keys {
+		size += len(k) + len(lbls[k]) + 16
+	}
+	var b strings.Builder
+	b.Grow(size)
+	var numBuf [20]byte
+	b.Write(strconv.AppendInt(numBuf[:0], int64(len(keys)), 10))
+	b.WriteByte(':')
+	writeLenPrefixed(&b, sandboxClass)
+	for _, k := range keys {
+		writeLenPrefixed(&b, k)
+		writeLenPrefixed(&b, lbls[k])
+	}
+	return b.String()
+}
+
+func writeLenPrefixed(b *strings.Builder, s string) {
+	var numBuf [20]byte
+	b.Write(strconv.AppendInt(numBuf[:0], int64(len(s)), 10))
+	b.WriteByte(':')
+	b.WriteString(s)
+}
+
+// workerGroup collects all entries sharing the same sandbox class and label
+// set so unpinned Matching calls evaluate selectors once per pool profile
+// rather than once per worker.
+type workerGroup struct {
+	sandboxClass string
+	labels       labels.Set
+	entries      []*workerEntry
 }
 
 // workerSnapshot is an immutable view of the fleet membership and indices,
-// replaced only on relist or when workers are added, deleted, or change node.
+// replaced only on relist or when workers are added, deleted, or change node,
+// sandbox class, or labels.
 type workerSnapshot struct {
 	all    []*workerEntry
 	byName map[string]*workerEntry
 	byNode map[string][]*workerEntry
+	groups []*workerGroup
 }
 
 func buildSnapshot(entries map[string]*workerEntry, prev *workerSnapshot) *workerSnapshot {
@@ -68,18 +141,23 @@ func buildSnapshot(entries map[string]*workerEntry, prev *workerSnapshot) *worke
 	byName := make(map[string]*workerEntry, n)
 
 	nodeHint := 0
+	groupHint := 0
 	if prev != nil {
 		nodeHint = len(prev.byNode)
+		groupHint = len(prev.groups)
 	}
 	nodeCounts := make(map[string]int, nodeHint)
+	groupCounts := make(map[string]int, groupHint)
 	for key, e := range entries {
 		all = append(all, e)
 		byName[key] = e
-		nodeCounts[e.worker.Load().GetNodeName()]++
+		nodeCounts[e.node]++
+		groupCounts[e.groupKey]++
 	}
 
-	// Carve all per-node slices from a single flat backing array with 3-index
-	// slicing so rebuilds do O(1) slice allocations regardless of node count.
+	// Carve all per-node and per-group slices from two flat backing arrays
+	// with 3-index slicing so rebuilds do O(1) slice allocations regardless of
+	// node count.
 	nodeBacking := make([]*workerEntry, n)
 	byNode := make(map[string][]*workerEntry, len(nodeCounts))
 	nodeOff := 0
@@ -87,15 +165,33 @@ func buildSnapshot(entries map[string]*workerEntry, prev *workerSnapshot) *worke
 		byNode[node] = nodeBacking[nodeOff : nodeOff : nodeOff+count]
 		nodeOff += count
 	}
+
+	groupBacking := make([]*workerEntry, n)
+	groupSlice := make([]workerGroup, len(groupCounts))
+	groups := make([]*workerGroup, 0, len(groupCounts))
+	groupByKey := make(map[string]*workerGroup, len(groupCounts))
+	groupOff := 0
 	for _, e := range all {
-		node := e.worker.Load().GetNodeName()
-		byNode[node] = append(byNode[node], e)
+		byNode[e.node] = append(byNode[e.node], e)
+		g, ok := groupByKey[e.groupKey]
+		if !ok {
+			count := groupCounts[e.groupKey]
+			g = &groupSlice[len(groups)]
+			g.sandboxClass = e.sandboxClass
+			g.labels = e.labels
+			g.entries = groupBacking[groupOff : groupOff : groupOff+count]
+			groupOff += count
+			groupByKey[e.groupKey] = g
+			groups = append(groups, g)
+		}
+		g.entries = append(g.entries, e)
 	}
 
 	return &workerSnapshot{
 		all:    all,
 		byName: byName,
 		byNode: byNode,
+		groups: groups,
 	}
 }
 
@@ -179,13 +275,52 @@ func (c *Cache) Start(ctx context.Context) error {
 	return nil
 }
 
-// Filter narrows which workers Cache.Matching yields. It is a superset hint:
-// the cache applies whichever indices it maintains and may yield extra workers,
-// so callers still check every constraint.
+// Filter selects cached workers matching every set field.
 type Filter struct {
 	// Nodes, when non-empty, restricts iteration to workers running on one of
 	// these nodes.
 	Nodes []string
+
+	// SandboxClass, when non-empty, restricts iteration to workers reporting
+	// this sandbox class.
+	SandboxClass string
+
+	// TemplateSelector and ActorSelector, when non-nil and non-empty, must both
+	// match the worker's labels.
+	TemplateSelector labels.Selector
+	ActorSelector    labels.Selector
+}
+
+func normalizeFilter(f Filter) (Filter, bool) {
+	if f.TemplateSelector != nil && f.TemplateSelector.Empty() {
+		f.TemplateSelector = nil
+	}
+	if f.ActorSelector != nil && f.ActorSelector.Empty() {
+		f.ActorSelector = nil
+	}
+	hasAttr := f.SandboxClass != "" || f.TemplateSelector != nil || f.ActorSelector != nil
+	return f, hasAttr
+}
+
+func (f Filter) matchesClassAndLabels(sandboxClass string, lbls labels.Set) bool {
+	if f.SandboxClass != "" && sandboxClass != f.SandboxClass {
+		return false
+	}
+	if f.TemplateSelector != nil && !f.TemplateSelector.Matches(lbls) {
+		return false
+	}
+	if f.ActorSelector != nil && !f.ActorSelector.Matches(lbls) {
+		return false
+	}
+	return true
+}
+
+// Matches reports whether w satisfies every field set on f.
+func (f Filter) Matches(w *ateapi.Worker) bool {
+	if len(f.Nodes) > 0 && !slices.Contains(f.Nodes, w.GetNodeName()) {
+		return false
+	}
+	return f.matchesClassAndLabels(hardware.SandboxClass(w.GetStatus()), labels.Set(w.GetLabels()))
 }
 
 func (c *Cache) snapshot() (*workerSnapshot, error) {
@@ -195,21 +330,36 @@ func (c *Cache) snapshot() (*workerSnapshot, error) {
 	return c.snap.Load(), nil
 }
 
-// Matching returns a reusable iterator over cached workers matching filter. It
-// reads from a lock-free snapshot without copying the fleet; yielded workers
-// must not be modified by the caller. Returns an error if the cache is not
-// ready (brief window during reconnect); callers are expected to retry.
+// Matching returns an exact, reusable iterator over cached workers satisfying
+// filter. It reads from a lock-free snapshot without copying the fleet; yielded
+// workers must not be modified by the caller. Returns an error if the cache is
+// not ready (brief window during reconnect); callers are expected to retry.
 func (c *Cache) Matching(filter Filter) (iter.Seq[*ateapi.Worker], error) {
 	snap, err := c.snapshot()
 	if err != nil {
 		return nil, err
 	}
+	filter, hasAttrFilter := normalizeFilter(filter)
 	nodes := filter.Nodes
 	if len(nodes) == 0 {
+		if !hasAttrFilter {
+			return func(yield func(*ateapi.Worker) bool) {
+				for _, e := range snap.all {
+					if !yield(e.worker.Load()) {
+						return
+					}
+				}
+			}, nil
+		}
 		return func(yield func(*ateapi.Worker) bool) {
-			for _, e := range snap.all {
-				if !yield(e.worker.Load()) {
-					return
+			for _, g := range snap.groups {
+				if !filter.matchesClassAndLabels(g.sandboxClass, g.labels) {
+					continue
+				}
+				for _, e := range g.entries {
+					if !yield(e.worker.Load()) {
+						return
+					}
 				}
 			}
 		}, nil
@@ -218,6 +368,9 @@ func (c *Cache) Matching(filter Filter) (iter.Seq[*ateapi.Worker], error) {
 		entries := snap.byNode[nodes[0]]
 		return func(yield func(*ateapi.Worker) bool) {
 			for _, e := range entries {
+				if hasAttrFilter && !filter.matchesClassAndLabels(e.sandboxClass, e.labels) {
+					continue
+				}
 				if !yield(e.worker.Load()) {
 					return
 				}
@@ -236,6 +389,9 @@ func (c *Cache) Matching(filter Filter) (iter.Seq[*ateapi.Worker], error) {
 	return func(yield func(*ateapi.Worker) bool) {
 		for _, entries := range nodeSlices {
 			for _, e := range entries {
+				if hasAttrFilter && !filter.matchesClassAndLabels(e.sandboxClass, e.labels) {
+					continue
+				}
 				if !yield(e.worker.Load()) {
 					return
 				}
@@ -316,9 +472,7 @@ func (c *Cache) relist(ctx context.Context) error {
 	}
 	newEntries := make(map[string]*workerEntry, len(workers))
 	for _, w := range workers {
-		e := &workerEntry{}
-		e.worker.Store(w)
-		newEntries[workerKey(w)] = e
+		newEntries[workerKey(w)] = newWorkerEntry(w)
 	}
 	snap := buildSnapshot(newEntries, c.snap.Load())
 	c.mu.Lock()
@@ -456,9 +610,7 @@ func (c *Cache) applyBatch(events []store.WorkerEvent) {
 		case store.WorkerEventCreated, store.WorkerEventUpdated:
 			entry, ok := c.entries[key]
 			if !ok {
-				entry = &workerEntry{}
-				entry.worker.Store(event.Worker)
-				c.entries[key] = entry
+				c.entries[key] = newWorkerEntry(event.Worker)
 				dirty = true
 				if len(c.handlers) > 0 {
 					toNotify = append(toNotify, event.Worker)
@@ -472,12 +624,12 @@ func (c *Cache) applyBatch(events []store.WorkerEvent) {
 				(existingVer > 0 && newVer == existingVer && existing.GetMetadata().GetUid() == event.Worker.GetMetadata().GetUid()) {
 				continue
 			}
-			if event.Worker.GetNodeName() != existing.GetNodeName() {
+			if event.Worker.GetNodeName() != entry.node ||
+				hardware.SandboxClass(event.Worker.GetStatus()) != entry.sandboxClass ||
+				!maps.Equal(event.Worker.GetLabels(), entry.labels) {
 				// Allocate a fresh entry so readers on the previous snapshot keep
-				// seeing a worker whose NodeName matches that snapshot's byNode key.
-				entry = &workerEntry{}
-				entry.worker.Store(event.Worker)
-				c.entries[key] = entry
+				// seeing a worker whose indexed attributes match that snapshot.
+				c.entries[key] = newWorkerEntry(event.Worker)
 				dirty = true
 			} else {
 				entry.worker.Store(event.Worker)

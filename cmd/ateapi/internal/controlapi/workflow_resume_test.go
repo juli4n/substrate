@@ -4014,6 +4014,12 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 
 type staticFleet []*ateapi.Worker
 
-func (f staticFleet) Matching(workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
-	return slices.Values(f), nil
+func (f staticFleet) Matching(filter workercache.Filter) (iter.Seq[*ateapi.Worker], error) {
+	return func(yield func(*ateapi.Worker) bool) {
+		for _, w := range f {
+			if filter.Matches(w) && !yield(w) {
+				return
+			}
+		}
+	}, nil
 }

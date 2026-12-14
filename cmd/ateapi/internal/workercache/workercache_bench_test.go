@@ -22,6 +22,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // BenchmarkWorkers times Workers(), which copies the fleet into a slice for
@@ -51,12 +52,22 @@ func BenchmarkWorkers(b *testing.B) {
 }
 
 // BenchmarkMatching times the lock-free, zero-copy iterator that Schedule uses
-// for both full-fleet and single-node (pinned) lookups.
+// for full-fleet, multi-pool (by-class + selector), and single-node lookups.
 func BenchmarkMatching(b *testing.B) {
+	const numPools = 20
+	classes := []string{"gvisor", "microvm"}
 	for _, n := range []int{100, 1000, 10000} {
 		workers := make([]*ateapi.Worker, 0, n)
 		for i := range n {
-			workers = append(workers, makeWorkerOnNode("ns", fmt.Sprintf("w-%d", i), fmt.Sprintf("node-%d", i/4), 1))
+			poolIdx := i % numPools
+			workers = append(workers, makeTypedWorker(
+				"ns",
+				fmt.Sprintf("w-%d", i),
+				fmt.Sprintf("node-%d", i/4),
+				classes[poolIdx%len(classes)],
+				map[string]string{"pool": fmt.Sprintf("p%d", poolIdx), "tier": "1"},
+				1,
+			))
 		}
 		c := workercache.New(newFakeStore(workers...), time.Hour)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -64,7 +75,15 @@ func BenchmarkMatching(b *testing.B) {
 			cancel()
 			b.Fatal(err)
 		}
-		pinnedFilter := workercache.Filter{Nodes: []string{fmt.Sprintf("node-%d", (n/2)/4)}}
+		pinnedFilter := workercache.Filter{
+			Nodes:            []string{fmt.Sprintf("node-%d", (n/2)/4)},
+			SandboxClass:     "gvisor",
+			TemplateSelector: labels.SelectorFromSet(labels.Set{"tier": "1"}),
+		}
+		poolFilter := workercache.Filter{
+			SandboxClass:     "gvisor",
+			TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "p0"}),
+		}
 		b.Run(fmt.Sprintf("all/n=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -81,6 +100,23 @@ func BenchmarkMatching(b *testing.B) {
 				}
 			}
 		})
+		b.Run(fmt.Sprintf("by-pool/n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			want := n / numPools
+			for b.Loop() {
+				seq, err := c.Matching(poolFilter)
+				if err != nil {
+					b.Fatal(err)
+				}
+				count := 0
+				for range seq {
+					count++
+				}
+				if count != want {
+					b.Fatalf("Matching(pool) yielded %d workers, want %d", count, want)
+				}
+			}
+		})
 		b.Run(fmt.Sprintf("by-node/n=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -92,8 +128,8 @@ func BenchmarkMatching(b *testing.B) {
 				for range seq {
 					count++
 				}
-				if count != 4 {
-					b.Fatalf("Matching(%+v) yielded %d workers, want 4", pinnedFilter, count)
+				if count != 2 {
+					b.Fatalf("Matching(%+v) yielded %d workers, want 2", pinnedFilter, count)
 				}
 			}
 		})
